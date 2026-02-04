@@ -1,6 +1,6 @@
 import math
 
-import mup
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,6 +12,22 @@ from transformers.utils import ModelOutput
 from genie.factorization_utils import FactorizedEmbedding, factorize_labels
 from genie.config import GenieConfig
 from genie.st_transformer import STTransformerDecoder
+
+_mup_ok = False
+try:
+    import mup  # type: ignore[import-not-found]
+
+    _mup_ok = True
+except Exception:
+    # Optional dependency. Most configs set use_mup=false, and in that case we do
+    # not need muP at runtime.
+    _mup_ok = False
+
+
+_AMP_BF16 = os.environ.get("AMP_BF16", "false").lower() == "true"
+_MATMUL_PRECISION = os.environ.get("MATMUL_PRECISION", "").lower().strip()
+if _MATMUL_PRECISION in ("high", "medium"):
+    torch.set_float32_matmul_precision(_MATMUL_PRECISION)
 
 
 def cosine_schedule(u):
@@ -57,10 +73,21 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
             mask_token_id=self.mask_token_id,
         )
 
+        if config.use_mup and not _mup_ok:
+            raise RuntimeError("config.use_mup=true but 'mup' is not installed")
         cls = FixedMuReadout if config.use_mup else nn.Linear  # (Fixed)MuReadout might slow dow down compiled training?
         self.out_x_proj = cls(config.d_model, config.factored_vocab_size * config.num_factored_vocabs)
 
         self.config = config
+        # Receipt counter: how many full forward logits passes were executed.
+        # This is a direct proxy for energy/compute cost in MaskGIT sampling loops.
+        self._compute_logits_calls: int = 0
+
+    def reset_compute_logits_calls(self) -> None:
+        self._compute_logits_calls = 0
+
+    def get_compute_logits_calls(self) -> int:
+        return int(self._compute_logits_calls)
 
     def generate(
         self,
@@ -253,16 +280,23 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         return relevant_loss, relevant_acc
 
     def compute_logits(self, x_THW):
+        self._compute_logits_calls += 1
         # x_THW is for z0,...,zT while x_targets is z1,...,zT
+        # Optional speed/energy mode: enable Tensor Core path via bf16 autocast on CUDA.
+        # Enabled only when AMP_BF16=true in env to avoid silently changing numerics.
+        if _AMP_BF16 and x_THW.is_cuda:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                x_TS = rearrange(x_THW, "B T H W -> B T (H W)")
+                x_TSC = self.token_embed(x_TS)
+                x_TSC = self.decoder(x_TSC + self.pos_embed_TSC)
+                x_next_TSC = self.out_x_proj(x_TSC)
+                return rearrange(x_next_TSC, "B T (H W) C -> B C T H W", H=self.h, W=self.w)
+
         x_TS = rearrange(x_THW, "B T H W -> B T (H W)")
         x_TSC = self.token_embed(x_TS)
-
-        # additive embeddings, using the same vocab space
         x_TSC = self.decoder(x_TSC + self.pos_embed_TSC)
         x_next_TSC = self.out_x_proj(x_TSC)
-
-        logits_CTHW = rearrange(x_next_TSC, "B T (H W) C -> B C T H W", H=self.h, W=self.w)
-        return logits_CTHW
+        return rearrange(x_next_TSC, "B T (H W) C -> B C T H W", H=self.h, W=self.w)
 
     def forward(self, input_ids, labels):
         T, H, W = self.config.T, self.h, self.w
@@ -283,7 +317,7 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         std = 0.02
         for module in self.modules():
             if isinstance(module, nn.Linear):
-                if hasattr(module.weight, "infshape"):  # muP
+                if hasattr(module.weight, "infshape") and _mup_ok:  # muP
                     mup.normal_(module.weight, mean=0.0, std=std)
                 else:
                     module.weight.data.normal_(mean=0.0, std=std)
@@ -296,6 +330,8 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
                     module.weight.data[module.padding_idx].zero_()
 
     def set_mup_shapes(self, rescale_params=False):
+        if not _mup_ok:
+            raise RuntimeError("set_mup_shapes requires 'mup' to be installed")
         base_config = self.config.shallow_copy()
         base_config.num_heads = 8
         base_config.d_model = 256  # currently hardcoding to this shape
@@ -313,11 +349,12 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
         return model
 
 
-class FixedMuReadout(mup.MuReadout):
-    def forward(self, x):
-        """
-        Using `return super(mup.MuReadout, self).forward(self.output_mult * x / self.width_mult())` with `torch.compile`
-        results in two divisions by `self.width_mult()` for some reason
-        """
-        # return F.linear(self.output_mult * x / self.width_mult(), self.weight, self.bias)  # equivalent
-        return nn.Linear.forward(self, self.output_mult * x / self.width_mult())
+if _mup_ok:
+    class FixedMuReadout(mup.MuReadout):
+        def forward(self, x):
+            """
+            Using `return super(mup.MuReadout, self).forward(self.output_mult * x / self.width_mult())` with `torch.compile`
+            results in two divisions by `self.width_mult()` for some reason
+            """
+            # return F.linear(self.output_mult * x / self.width_mult(), self.weight, self.bias)  # equivalent
+            return nn.Linear.forward(self, self.output_mult * x / self.width_mult())

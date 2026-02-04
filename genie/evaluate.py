@@ -47,6 +47,13 @@ def parse_args():
         help="Batch size, current script only supports a single GPU."
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        choices=["cpu", "cuda"],
+        default=None,
+        help="Device to run evaluation on. Default: cuda if available else cpu.",
+    )
+    parser.add_argument(
         "--maskgit_steps", type=int, default=2, help="Number of MaskGIT sampling steps."
     )
     parser.add_argument(
@@ -61,6 +68,20 @@ def parse_args():
     parser.add_argument(
         "--max_examples", type=int,
         help="If specified, will stop evaluation early after `max_examples` examples."
+    )
+    parser.add_argument(
+        "--skip_decode",
+        action="store_true",
+        help="Skip decoding and LPIPS (focus on generation/logits only).",
+    )
+    parser.add_argument(
+        "--loss_only",
+        action="store_true",
+        help=(
+            "Fast path: compute only CE loss on temporally teacher-forced logits, "
+            "skipping MaskGIT sampling, decoding, LPIPS, and accuracy. "
+            "This reduces the number of forward passes and avoids extra Python overhead."
+        ),
     )
 
     return parser.parse_args()
@@ -102,6 +123,8 @@ class GenieEvaluator:
         """
         inputs_THW = rearrange(input_ids, "b (t h w) -> b t h w", t=WINDOW_SIZE,
                                h=self.args.latent_h, w=self.args.latent_w).to(self.device)
+        # Receipt: count full-logits passes for this batch.
+        self.model.reset_compute_logits_calls()
         all_samples = []
         all_logits = []
         for timestep in range(1, WINDOW_SIZE):
@@ -109,16 +132,38 @@ class GenieEvaluator:
             inputs_masked = inputs_THW.clone()
             inputs_masked[:, timestep:] = self.model.mask_token_id
 
-            # MaskGIT sampling
-            samples_HW, factored_logits = self.model.maskgit_generate(
-                inputs_masked, out_t=timestep, maskgit_steps=self.args.maskgit_steps,
-                temperature=self.args.temperature,
-            )
+            if self.args.loss_only:
+                # Loss-only fast path:
+                # We only need the *initial* logits for CE loss. Running MaskGIT sampling
+                # (and multiple refinement steps) is unnecessary and wastes compute.
+                logits_CTHW = self.model.compute_logits(inputs_masked)
+                logits_CHW = logits_CTHW[:, :, timestep]
+                factored_logits = rearrange(
+                    logits_CHW,
+                    "b (num_vocabs vocab_size) h w -> b vocab_size num_vocabs h w",
+                    vocab_size=self.args.factored_vocab_size,
+                    num_vocabs=self.args.num_factored_vocabs,
+                )
+                # Provide a dummy sample tensor (not used in loss-only mode).
+                samples_HW = torch.full(
+                    (inputs_masked.size(0), self.args.latent_h, self.args.latent_w),
+                    self.model.mask_token_id,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+            else:
+                # MaskGIT sampling
+                samples_HW, factored_logits = self.model.maskgit_generate(
+                    inputs_masked, out_t=timestep, maskgit_steps=self.args.maskgit_steps,
+                    temperature=self.args.temperature,
+                )
 
             all_samples.append(samples_HW)
             all_logits.append(factored_logits)
 
         samples_THW = torch.stack(all_samples, dim=1)
+        # Store for printing in main loop without changing return type.
+        self.last_compute_logits_calls = self.model.get_compute_logits_calls()
         return samples_THW, torch.stack(all_logits, dim=3)
 
     def predict_next_frames(self, samples_THW) -> torch.Tensor:
@@ -146,19 +191,27 @@ class GenieEvaluator:
 def main():
     transformers.set_seed(42)
     args = parse_args()
+    if args.device is None:
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     val_dataset = RawTokenDataset(args.val_data_dir, window_size=WINDOW_SIZE, stride=STRIDE, filter_overlaps=True)
     args.latent_h = args.latent_w = val_dataset.metadata["s"]
+    # Mirror model config fields for factoring (used in loss_only fast path).
+    args.num_factored_vocabs = val_dataset.metadata.get("num_factored_vocabs", 2)
+    args.factored_vocab_size = val_dataset.metadata.get("factored_vocab_size", 512)
 
     decode_latents = decode_latents_wrapper()
-    lpips_alex = lpips.LPIPS(net="alex")  # Calculate LPIPS w/ AlexNet, which is the fastest model out of their options
+    lpips_alex = None
+    if not (args.loss_only or args.skip_decode):
+        # Calculate LPIPS w/ AlexNet, which is the fastest model out of their options
+        lpips_alex = lpips.LPIPS(net="alex")
 
     if args.max_examples is not None:
         val_dataset.valid_start_inds = val_dataset.valid_start_inds[:args.max_examples]
 
     dataloader = DataLoader(val_dataset, collate_fn=default_data_collator, batch_size=args.batch_size)
 
-    evaluator = GenieEvaluator(args, decode_latents)
+    evaluator = GenieEvaluator(args, decode_latents, device=args.device)
     metrics = defaultdict(AvgMetric)
 
     if args.save_outputs_dir is not None:
@@ -176,24 +229,34 @@ def main():
 
         loss = compute_loss(batch["labels"], factored_logits)
 
-        acc = (reshaped_input_ids[:, 1:].to("cuda") == samples).float().mean().item()
-
         metrics["loss"].update(loss, batch_size)
-        metrics["acc"].update(acc, batch_size)
+        if not args.loss_only:
+            acc = (reshaped_input_ids[:, 1:].to(args.device) == samples).float().mean().item()
+            metrics["acc"].update(acc, batch_size)
 
-        start_time = time.time()
-        pred_frames = evaluator.predict_next_frames(samples)
-        metrics["dec_time"].update((time.time() - start_time) / frames_per_batch, batch_size)
+            if not args.skip_decode:
+                start_time = time.time()
+                pred_frames = evaluator.predict_next_frames(samples)
+                metrics["dec_time"].update((time.time() - start_time) / frames_per_batch, batch_size)
 
-        decoded_gtruth = decode_tokens(reshaped_input_ids, decode_latents)
-        metrics["pred_lpips"].update_list(compute_lpips(decoded_gtruth[:, 1:], pred_frames, lpips_alex))
+                decoded_gtruth = decode_tokens(reshaped_input_ids, decode_latents)
+                metrics["pred_lpips"].update_list(
+                    compute_lpips(decoded_gtruth[:, 1:], pred_frames, lpips_alex)
+                )
         
-        print({key: f"{val.mean():.4f}" for key, val in metrics.items()})
+        msg = {key: f"{val.mean():.4f}" for key, val in metrics.items()}
+        # Receipt: compute_logits calls per generated frame (lower is better).
+        calls = getattr(evaluator, "last_compute_logits_calls", None)
+        if isinstance(calls, int):
+            msg["compute_logits_calls"] = calls
+            msg["compute_logits_calls_per_frame"] = f"{calls / max(1, frames_per_batch):.2f}"
+        print(msg)
         if args.save_outputs_dir is not None:
-            outputs_to_save["pred_frames"].append(pred_frames)
             outputs_to_save["pred_logits"].append(factored_logits)
-            outputs_to_save["gtruth_frames"].append(decoded_gtruth)
             outputs_to_save["gtruth_tokens"].append(reshaped_input_ids)
+            if not (args.loss_only or args.skip_decode):
+                outputs_to_save["pred_frames"].append(pred_frames)
+                outputs_to_save["gtruth_frames"].append(decoded_gtruth)
 
     if args.save_outputs_dir is not None:
         os.makedirs(args.save_outputs_dir, exist_ok=True)
