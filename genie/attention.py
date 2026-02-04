@@ -1,10 +1,21 @@
 import torch
 from torch import nn
-from xformers.ops import LowerTriangularMask, memory_efficient_attention, unbind
 import os
 
 
 XFORMERS_DISABLED = os.environ.get("XFORMERS_DISABLED", "false").lower() == "true"
+_xformers_ok = False
+try:
+    from xformers.ops import (  # type: ignore[import-not-found]
+        LowerTriangularMask,
+        memory_efficient_attention,
+        unbind,
+    )
+
+    _xformers_ok = True
+except Exception:
+    # Optional dependency: we can fall back to the naive attention path.
+    _xformers_ok = False
 
 class BasicSelfAttention(nn.Module):
     def __init__(
@@ -82,7 +93,7 @@ class MemoryEfficientAttention(BasicSelfAttention):
         x = self.proj(x)
         return x
 
-if XFORMERS_DISABLED:
+if XFORMERS_DISABLED or not _xformers_ok:
     SelfAttention = BasicSelfAttention
 else:
     SelfAttention = MemoryEfficientAttention
