@@ -102,5 +102,6 @@ def factorize_labels(
 
 def nth_root(x, n):
     root = round(x ** (1 / n))
-    assert root ** n == x, (x, n, root)
+    if root ** n != x:
+        raise ValueError(f"Cannot compute exact integer {n}-th root of {x} (closest: {root})")
     return root

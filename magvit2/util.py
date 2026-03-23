@@ -36,11 +36,17 @@ def md5_hash(path):
 
 
 def get_ckpt_path(name, root, check=False):
-    assert name in URL_MAP
+    if name not in URL_MAP:
+        raise ValueError(f"Unknown checkpoint name: {name!r}. Available: {list(URL_MAP.keys())}")
     path = os.path.join(root, CKPT_MAP[name])
     if not os.path.exists(path) or (check and not md5_hash(path) == MD5_MAP[name]):
         print("Downloading {} model from {} to {}".format(name, URL_MAP[name], path))
         download(URL_MAP[name], path)
         md5 = md5_hash(path)
-        assert md5 == MD5_MAP[name], md5
+        if md5 != MD5_MAP[name]:
+            raise RuntimeError(
+                f"Checkpoint integrity check failed for {name!r}: "
+                f"expected MD5 {MD5_MAP[name]}, got {md5}. "
+                f"The downloaded file may be corrupted or tampered with."
+            )
     return path
