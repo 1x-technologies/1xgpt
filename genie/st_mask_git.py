@@ -31,7 +31,8 @@ class STMaskGIT(nn.Module, PyTorchModelHubMixin):
     def __init__(self, config: GenieConfig):
         super().__init__()
         self.h = self.w = math.isqrt(config.S)
-        assert self.h**2 == config.S, "Expected S to be square"
+        if self.h**2 != config.S:
+            raise ValueError(f"Expected S ({config.S}) to be a perfect square, got isqrt={self.h}")
 
         self.decoder = STTransformerDecoder(
             num_layers=config.num_layers,

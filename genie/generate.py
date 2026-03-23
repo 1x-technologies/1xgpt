@@ -62,7 +62,10 @@ def parse_args():
 @torch.no_grad()
 def main():
     args = parse_args()
-    assert args.num_prompt_frames <= args.window_size
+    if args.num_prompt_frames > args.window_size:
+        raise ValueError(
+            f"num_prompt_frames ({args.num_prompt_frames}) must be <= window_size ({args.window_size})"
+        )
     val_dataset = RawTokenDataset(args.val_data_dir, window_size=args.window_size, stride=STRIDE)
     latent_side_len = val_dataset.metadata["s"]
 
