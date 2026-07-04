@@ -83,7 +83,7 @@ def main():
         if args.teacher_force_time:
             prompt_THW = example_THW.clone()
             # Masked prediction for this timestep only, after which we provide ground-truth
-            prompt_THW[:, timestep:] = model.image_mask_token
+            prompt_THW[:, timestep:] = model.mask_token_id
 
         samples_HW, _ = model.maskgit_generate(
             prompt_THW, out_t=timestep, maskgit_steps=args.maskgit_steps, temperature=args.temperature,
