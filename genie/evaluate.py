@@ -27,6 +27,17 @@ from eval_utils import decode_tokens, compute_lpips, AvgMetric, compute_loss
 from genie.st_mask_git import STMaskGIT
 
 
+def resolve_device(requested: str) -> str:
+    """Resolve 'auto' to the best available backend, otherwise pass through."""
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 # Hardcoded values for the v1.1 dataset
 WINDOW_SIZE = 16
 STRIDE = 15  # Data is 30 Hz so with stride 15, video is 2 Hz
@@ -59,6 +70,11 @@ def parse_args():
              "Specifically, will save `{pred_frames,pred_logits,gtruth_frames,gtruth_tokens}.pt`"
     )
     parser.add_argument(
+        "--device", type=str, default="auto",
+        help="Device to run on: 'auto', 'cuda', 'mps' or 'cpu'. "
+             "'auto' picks cuda, then mps, then cpu."
+    )
+    parser.add_argument(
         "--max_examples", type=int,
         help="If specified, will stop evaluation early after `max_examples` examples."
     )
@@ -67,8 +83,10 @@ def parse_args():
 
 
 class GenieEvaluator:
-    def __init__(self, args, decode_latents, device="cuda"):
+    def __init__(self, args, decode_latents, device=None):
         super().__init__()
+
+        device = device if device is not None else args.device
 
         self.model = STMaskGIT.from_pretrained(args.checkpoint_dir)
 
@@ -146,11 +164,13 @@ class GenieEvaluator:
 def main():
     transformers.set_seed(42)
     args = parse_args()
+    args.device = resolve_device(args.device)
+    print(f"Running on device: {args.device}")
 
     val_dataset = RawTokenDataset(args.val_data_dir, window_size=WINDOW_SIZE, stride=STRIDE, filter_overlaps=True)
     args.latent_h = args.latent_w = val_dataset.metadata["s"]
 
-    decode_latents = decode_latents_wrapper()
+    decode_latents = decode_latents_wrapper(device=args.device)
     lpips_alex = lpips.LPIPS(net="alex")  # Calculate LPIPS w/ AlexNet, which is the fastest model out of their options
 
     if args.max_examples is not None:
@@ -176,7 +196,7 @@ def main():
 
         loss = compute_loss(batch["labels"], factored_logits)
 
-        acc = (reshaped_input_ids[:, 1:].to("cuda") == samples).float().mean().item()
+        acc = (reshaped_input_ids[:, 1:].to(evaluator.device) == samples).float().mean().item()
 
         metrics["loss"].update(loss, batch_size)
         metrics["acc"].update(acc, batch_size)
